@@ -454,6 +454,7 @@ The learning rate, schedule and LoRA values follow Liquid's
    %cd Satquery
    !pip install -q uv
    !uv pip install -q --system -e . --group dev
+   !uv pip uninstall -q --system torchao
    !python -c "import sys, torch; print(sys.version, torch.__version__, torch.cuda.is_available(), torch.cuda.device_count())"
    !python -m pytest -q
    ```
@@ -461,6 +462,9 @@ The learning rate, schedule and LoRA values follow Liquid's
    `--system` installs into Kaggle's own Python and keeps the PyTorch that is already there, which matches
    Kaggle's GPU driver. So on Kaggle, run `python` and `torchrun` directly. Do not use `uv sync` or `uv run` there:
    they create a separate environment and download another PyTorch.
+
+   Kaggle comes with `torchao` 0.10, and PEFT refuses to create LoRA adapters while a version older than 0.16 is
+   installed. This project does not use it, so it is removed. Do not go on to training if a test fails.
 
 4. Check the model, build the public training data, then train one task. For your own data, leave out `prepare_data.py`
    and use the path that the notebook's sidebar shows, such as `/kaggle/input/my-dataset/train.jsonl`:
@@ -505,6 +509,7 @@ The other settings are in the `training` section of `config.yaml`. With the defa
 | Out of memory in training | Lower `tiling.chip_size` and render the data again. `batch_size` is already 1. |
 | Loss is `nan` | Lower `training.learning_rate`. fp16 overflows more easily than bf16. |
 | Gemma's answer is empty or nonsense | Set `llm.hf.dtype: float32`. Gemma was released in bf16, and its fp16 behaviour on a T4 is untested here. If that runs out of memory, use `openai_compatible` or `"null"`. |
+| `Found an incompatible version of torchao` | Run `!uv pip uninstall --system torchao`, then restart the notebook. |
 | `this GPU has no bf16 support` | Set `vlm.dtype: float16`. |
 
 ## Comparing backbones
