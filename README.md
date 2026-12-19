@@ -437,9 +437,6 @@ The learning rate, schedule and LoRA values follow Liquid's
    Kaggle's GPU driver. So on Kaggle, run `python` and `torchrun` directly. Do not use `uv sync` or `uv run` there:
    they create a separate environment and download another PyTorch.
 
-   While the GitHub repository is private, `git clone` fails on Kaggle. Upload the repository folder as a
-   Kaggle dataset instead, and copy it in place of the first line: `!cp -r /kaggle/input/satquery-code Satquery`.
-
 4. Check the model, then train one task. Replace `/kaggle/input/my-dataset` with the path that the notebook's
    sidebar shows for your dataset:
 
