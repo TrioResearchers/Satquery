@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "satquery"
+version = "0.1.0"
+description = "Satellite-image question answering with one small vision-language model and one LoRA adapter per task"
+readme = "README.md"
+requires-python = ">=3.11"
+license-files = ["LICENSE"]
+dependencies = [
+    # Only a minimum for PyTorch, so that an installed build such as Kaggle's is kept. uv.lock has the tested version.
+    "torch>=2.6",
+    "torchvision",
+    # Versions that Liquid's LFM3-VL notebook was tested with.
+    "transformers==5.24.1",
+    "trl==1.16.0",
+    "peft==0.21.2",
+    "accelerate==1.15.0",
+    "datasets==5.1.0",
+    "bitsandbytes==0.50.2",
+    "rasterio>=1.4",
+    "affine>=3.0",
+    "numpy>=1.26",
+    "pillow>=10",
+    "pyyaml>=6",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+# On Windows, PyPI has only a CPU build of PyTorch. This index has the CUDA build.
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu130", marker = "sys_platform == 'win32'" }]
+torchvision = [{ index = "pytorch-cu130", marker = "sys_platform == 'win32'" }]
+
+[tool.setuptools]
+packages = ["satquery"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests", "scripts"]
+markers = ["gpu: needs CUDA and the VLM weights already in the Hugging Face cache"]
+filterwarnings = ["ignore::rasterio.errors.NotGeoreferencedWarning"]

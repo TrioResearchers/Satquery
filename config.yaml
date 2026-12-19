@@ -1,0 +1,100 @@
+# The only configuration file of satquery. Every value is explained here.
+# Relative paths are resolved from the directory you run the command in.
+
+# --- Vision-language model -------------------------------------------------
+vlm:
+  backbone: lfm3_vl_2b      # a key of `backbones` below
+  device: cuda:0            # cuda:0, cuda:1 or cpu
+  dtype: float16            # float16 for T4 (no bf16); bfloat16 on newer GPUs; float32 on CPU
+  enable_thinking: false    # used only if the chat template has the switch (LFM3-VL does)
+  max_new_tokens: 1024      # raise to 8192 or more when enable_thinking is true
+
+backbones:
+  lfm3_vl_2b:
+    model_id: LiquidAI/LFM3-VL-2B
+    revision: f0d0e1df7bbbfad5bee7ea013f07ab1e9045645e   # pinned: its processor runs code from the repository
+    trust_remote_code: true   # for the processor only; the model always uses the Transformers class
+    # Sampling values from the model card. `repetition_penalty` is also used in greedy decoding.
+    sampling: {temperature: 0.1, top_k: 50, repetition_penalty: 1.1}
+  lfm2_5_vl_3b:
+    model_id: LiquidAI/LFM2.5-VL-3B
+    revision: 35a118d938ce6d123ac2d371649f24a8efb69058
+    trust_remote_code: false
+    sampling: {temperature: 0.2, top_k: 50, repetition_penalty: 1.0}
+
+# --- LoRA adapters, one per task -------------------------------------------
+adapters:
+  enabled: true             # false: always use the base VLM
+  dir: adapters             # adapters/<task>/; a task without a folder uses the base VLM
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  include_short_conv: false # also adapt the language model's short convolutions (Liquid's notebook does)
+  include_vision: false     # also adapt the vision encoder
+
+# --- Text LLM that writes the final answer ----------------------------------
+llm:
+  backend: hf               # hf, openai_compatible or "null" (returns the verified JSON, no model)
+  max_new_tokens: 256
+  hf:
+    model_id: google/gemma-4-E4B-it
+    revision: 4ecc2ba63bcac23ba4a767fc87025b1450f84c9c
+    device: cuda:1          # the second Kaggle GPU
+    dtype: float16
+    load_in_4bit: true      # the weights are 16.0 GB in half precision, too big for one T4
+  openai_compatible:        # Ollama, vLLM, llama.cpp server
+    base_url: http://localhost:11434/v1
+    model: gemma4:e4b       # the name your server uses
+    api_key_env: OPENAI_API_KEY   # environment variable that holds the key; may be unset
+    timeout_s: 120
+
+# --- Router ------------------------------------------------------------------
+router:
+  same_date_tolerance_days: 0   # dates at most this far apart count as the same date
+  llm_fallback: false           # ask the text LLM when no rule matches
+
+# --- Reading images ------------------------------------------------------------
+io:
+  s1_band_names: [VV, VH]   # used only when a Sentinel-1 file has no band descriptions
+  s2_band_names: null       # same for Sentinel-2, for example [B2, B3, B4, B8]
+  sar_units: auto           # auto, db or linear
+  sar_linear_floor: 1.0e-5  # linear values are clipped here before 10*log10 (= -50 dB)
+  s2_boa_offset: -1000      # used only when the file metadata has no BOA_ADD_OFFSET; 0 for baseline < 04.00
+  s2_quantification: 10000  # used only when the file metadata has no quantification value
+
+# --- Rendering calibrated arrays to RGB for the VLM ------------------------------
+render:
+  sar_view: dual_pol        # dual_pol or vv_gray
+  optical_view: true_color  # true_color, nir_false_color, swir, ndvi or ndwi
+  stretch: joint            # joint, separate or fixed
+  percentiles: [2, 98]      # for joint and separate
+  fixed_windows:            # for fixed; dB for SAR, reflectance for bands, index value for NDVI/NDWI
+    VV: [-25, 0]
+    VH: [-32, -5]
+    VV-VH: [0, 15]
+    B3: [0.0, 0.3]
+    B2: [0.0, 0.3]
+    B4: [0.0, 0.3]
+    B8: [0.0, 0.5]
+    B8A: [0.0, 0.5]
+    B12: [0.0, 0.5]
+    NDVI: [-1.0, 1.0]
+    NDWI: [-1.0, 1.0]
+  lee_filter: false         # speckle filter, applied to the rendering only
+  lee_window: 7             # odd number of pixels
+  lee_looks: 4.4            # equivalent number of looks; 4.4 is typical for Sentinel-1 IW GRDH
+
+tiling:
+  chip_size: 512            # pixels
+  max_chips: 64             # larger scenes raise an error instead of running for hours
+
+# --- scripts/train_lora.py ---------------------------------------------------------
+training:
+  epochs: 1
+  learning_rate: 2.0e-4
+  batch_size: 1             # per GPU
+  grad_accum: 8
+  warmup_fraction: 0.05
+  logging_steps: 10
+  save_steps: 200
+  seed: 42

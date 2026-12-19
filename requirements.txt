@@ -1,0 +1,2 @@
+# The dependencies are in pyproject.toml. This file is for tools that expect a requirements.txt.
+-e .
