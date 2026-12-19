@@ -332,7 +332,32 @@ notebook also trains.
 
 ## Training data
 
-Training data is a JSONL file: one JSON object per line. One file can hold all four tasks;
+**Public data.** `prepare_data.py` builds `train.jsonl`, `val.jsonl` and `images/` for `grounding` and `vqa`:
+
+```bash
+uv run python scripts/prepare_data.py --output data
+```
+
+| Option | Dataset | Gives | Licence |
+|---|---|---|---|
+| `--dior` | [DIOR-RSVG](https://github.com/ZhanYang-nwpu/RSVG-pytorch): aerial photos, objects such as ships and bridges | `grounding` | CC BY-NC 4.0, **non-commercial only** |
+| `--vrsbench` | [VRSBench](https://huggingface.co/datasets/xiang709/VRSBench): aerial photos, objects and questions | `grounding`, `vqa` | Unclear: its page names both CC BY 4.0 and CC BY-NC 4.0 |
+| `--bigearthnet` | [BigEarthNet.txt](https://huggingface.co/datasets/BIFOLD-BigEarthNetv2-0/BigEarthNet.txt) with [Sentinel-2 pictures](https://huggingface.co/datasets/timm/bigearthnet-v2-rgb): land cover | `grounding`, `vqa` | CC BY 4.0 (text), CDLA-Permissive 1.0 (pictures) |
+
+Each option is a number of pictures, 1000 by default; 0 leaves the dataset out. A picture gives at most two rows per
+task, and some BigEarthNet pictures also give a request for something that is not there. The script downloads about
+0.5 GB of annotations and only the pictures it needs.
+
+- About 10% of the pictures go to `val.jsonl`. VRSBench contains DIOR photos, so both are divided by original photo,
+  and no photo is in both files. This is not the authors' division: do not report scores on the official test
+  sets of DIOR-RSVG or VRSBench after training on this data.
+- The labels are not perfect. Some VRSBench sentences name the wrong side of the picture, and BigEarthNet boxes follow
+  a land-cover map, not the visible edges.
+- There is no radar, and BigEarthNet's colours are stretched differently from `render.stretch: joint`. Add your own
+  Sentinel images, as shown below, for the best results on them.
+- The DIOR-RSVG files come from a copy on Hugging Face, because the authors' own copy is on Google Drive.
+
+**The format.** Training data is a JSONL file: one JSON object per line. One file can hold all four tasks;
 `train_lora.py` uses only the rows of its task.
 
 <!-- tested: training-row -->
@@ -421,7 +446,7 @@ The learning rate, schedule and LoRA values follow Liquid's
 [LFM3-VL notebook](https://github.com/Liquid4All/cookbook/blob/main/finetuning/notebooks/lfm3_vl_sft_with_trl.ipynb).
 
 1. Create a notebook. In the settings, choose the accelerator **GPU T4 x2** and turn **Internet** on.
-2. Add your images and JSONL files as a Kaggle dataset.
+2. If you have your own training data, add the images and JSONL files as a Kaggle dataset. For public data, see step 4.
 3. Install, then check the environment. You should see Python 3.11 or newer, `True` and `2`.
 
    ```text
@@ -437,15 +462,16 @@ The learning rate, schedule and LoRA values follow Liquid's
    Kaggle's GPU driver. So on Kaggle, run `python` and `torchrun` directly. Do not use `uv sync` or `uv run` there:
    they create a separate environment and download another PyTorch.
 
-4. Check the model, then train one task. Replace `/kaggle/input/my-dataset` with the path that the notebook's
-   sidebar shows for your dataset:
+4. Check the model, build the public training data, then train one task. For your own data, leave out `prepare_data.py`
+   and use the path that the notebook's sidebar shows, such as `/kaggle/input/my-dataset/train.jsonl`:
 
    ```text
    !python scripts/smoke_test.py
-   !torchrun --nproc_per_node 2 scripts/train_lora.py --task grounding --train /kaggle/input/my-dataset/train.jsonl --eval /kaggle/input/my-dataset/val.jsonl
+   !python scripts/prepare_data.py --output /kaggle/working/data
+   !torchrun --nproc_per_node 2 scripts/train_lora.py --task grounding --train /kaggle/working/data/train.jsonl --eval /kaggle/working/data/val.jsonl
    ```
 
-5. Repeat step 4 for the other tasks. Each adapter is saved to `adapters/<task>/`, replacing the untrained one.
+5. Repeat the last command for the other tasks; the public data has rows for `grounding` and `vqa`. Each adapter is saved to `adapters/<task>/`, replacing the untrained one.
    Download them before the session ends:
 
    ```text
@@ -539,7 +565,7 @@ uv run pytest -m gpu
 | `satquery/llm.py` | Text LLM backends and their system prompt |
 | `satquery/pipeline.py` | `Pipeline.answer(query, inputs, task=None) -> dict` |
 | `satquery/data.py` | Reading and checking the training JSONL |
-| `scripts/` | `smoke_test.py`, `init_adapters.py`, `train_lora.py`, `compare_backbones.py` |
+| `scripts/` | `smoke_test.py`, `init_adapters.py`, `prepare_data.py`, `train_lora.py`, `compare_backbones.py` |
 
 **Adding the conformal gate.** Regions already carry their measurements. Set `status` in `satquery/verify.py`
 to something other than `"unchecked"`, and describe the new values in `SYSTEM_PROMPT` in `satquery/llm.py`.
