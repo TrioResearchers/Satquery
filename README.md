@@ -45,6 +45,7 @@ them: every status is `"unchecked"`. See [Limitations](#limitations).
 [Training data](#training-data) ·
 [Training on Kaggle](#training-on-kaggle) ·
 [Comparing backbones](#comparing-backbones) ·
+[Evaluating an adapter](#evaluating-an-adapter) ·
 [Tests](#tests) ·
 [Code map](#code-map) ·
 [Limitations](#limitations) ·
@@ -538,6 +539,30 @@ uv run python scripts/compare_backbones.py --samples val.jsonl --limit 200 --out
 
 `compare.json` also holds every raw answer, so you can see why a sample failed.
 
+## Evaluating an adapter
+
+`eval_adapter.py` scores a trained `grounding` adapter against the base model on held-out rows. It loads the
+model once and answers every row twice, with the adapter off and on, using the exact prompt of the row and
+greedy decoding. So the adapter is the only difference between the two columns.
+
+```bash
+uv run python scripts/eval_adapter.py --rows data/val.jsonl --adapters adapters --output eval_grounding.json
+```
+
+`--rows` is a JSONL file in the training format, normally `val.jsonl` from `prepare_data.py`. Its photos are never
+in `train.jsonl`. `--limit N` uses only the first N rows. Boxes are compared on the 0–1000 scale of the shown image.
+
+| Column | Meaning |
+|---|---|
+| `parse_rate`, `valid_json_rate` | As in `compare_backbones.py` |
+| `acc@0.5` | Rows with objects: share whose first box has IoU ≥ 0.5 with some true box |
+| `mean_best_iou` | Rows with objects: IoU of the first box with its best true box, 0 for a missing box |
+| `recall@0.5`, `precision@0.5` | Rows with objects: all boxes matched one to one at IoU ≥ 0.5 |
+| `negative_accuracy` | Rows whose target is `{"objects": []}`: share where the model also finds nothing |
+
+The JSON file also has the scores per source (`dior`, `vrsbench`, `ben`, from the image names) and every raw
+answer of both settings.
+
 ## Tests
 
 ```bash
@@ -570,7 +595,7 @@ uv run pytest -m gpu
 | `satquery/llm.py` | Text LLM backends and their system prompt |
 | `satquery/pipeline.py` | `Pipeline.answer(query, inputs, task=None) -> dict` |
 | `satquery/data.py` | Reading and checking the training JSONL |
-| `scripts/` | `smoke_test.py`, `init_adapters.py`, `prepare_data.py`, `train_lora.py`, `compare_backbones.py` |
+| `scripts/` | `smoke_test.py`, `init_adapters.py`, `prepare_data.py`, `train_lora.py`, `compare_backbones.py`, `eval_adapter.py` |
 
 **Adding the conformal gate.** Regions already carry their measurements. Set `status` in `satquery/verify.py`
 to something other than `"unchecked"`, and describe the new values in `SYSTEM_PROMPT` in `satquery/llm.py`.
