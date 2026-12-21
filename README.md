@@ -4,29 +4,19 @@ Ask questions about satellite images in plain language. satquery is a research c
 vision-language model (VLM) looks at the images, with one LoRA adapter per task, and every region it
 claims is measured against the calibrated data before a text model writes the answer.
 
-```text
- query + 1 or 2 images
-        │
-        ▼
-   read & calibrate      SAR in dB, optical in reflectance (never overwritten)
-        │
-        ▼
-      router             vqa · grounding · change_vqa · fusion
-        │
-        ▼
-   align & render        RGB pictures, 512-pixel chips
-        │
-        ▼
- VLM + task adapter      LFM3-VL-2B (default) or LFM2.5-VL-3B → raw text
-        │
-        ▼
-      parse              typed result: answer, boxes in pixels and map coordinates
-        │
-        ▼
-      verify             dB, NDVI and NDWI inside each box, from the calibrated data
-        │
-        ▼
-    text LLM             short answer for a non-expert, from the verified JSON only
+```mermaid
+flowchart TD
+    input(["query + 1 or 2 images"])
+    read["<b>read & calibrate</b><br/>SAR in dB, optical in reflectance<br/>(never overwritten)"]
+    router["<b>router</b><br/>vqa · grounding · change_vqa · fusion"]
+    render["<b>align & render</b><br/>RGB pictures, 512-pixel chips"]
+    vlm["<b>VLM + task adapter</b><br/>LFM3-VL-2B (default) or LFM2.5-VL-3B<br/>→ raw text"]
+    parse["<b>parse</b><br/>typed result: answer,<br/>boxes in pixels and map coordinates"]
+    verify["<b>verify</b><br/>dB, NDVI and NDWI inside each box"]
+    llm["<b>text LLM</b><br/>short answer for a non-expert,<br/>from the verified JSON only"]
+
+    input --> read --> router --> render --> vlm --> parse --> verify --> llm
+    read -. calibrated data .-> verify
 ```
 
 **Status.** This is the untrained base. The adapters created by `init_adapters.py` do not change the
@@ -148,19 +138,25 @@ print(result["final"])
 | `change_vqa` | 2 of the same sensor | `changed` (true, false or null), `answer`, `regions` |
 | `fusion` | 1 SAR and 1 optical | `answer`, `views_used` (`sar`, `optical`) |
 
-The router applies these rules in order, and the first match wins. Each decision is logged with its
-reason.
+The router asks these questions in order, and the first "yes" decides. Each decision is logged with its
+reason and its `method`, shown under each task.
 
-| # | Condition | Task | `method` |
-|---|---|---|---|
-| 1 | You passed a task | that task | `override` |
-| 2 | The images have two different dates | `change_vqa` | `rule` |
-| 3 | SAR and optical together, on the same date or with an unknown date | `fusion` | `rule` |
-| 4 | Location wording: where, locate, find, show, mark, outline, box, which part | `grounding` | `rule` |
-| 5 | Nothing matched and `router.llm_fallback` is off | `vqa` | `default` |
-| 6 | Nothing matched and `router.llm_fallback` is on | the LLM's choice | `llm` |
+```mermaid
+flowchart TD
+    start(["query + images"]) --> override{"task passed?"}
+    override -- yes --> t1["that task<br/><code>override</code>"]
+    override -- no --> dates{"two different dates?"}
+    dates -- yes --> t2["change_vqa<br/><code>rule</code>"]
+    dates -- no --> mixed{"SAR and optical,<br/>same or unknown date?"}
+    mixed -- yes --> t3["fusion<br/><code>rule</code>"]
+    mixed -- no --> where{"location wording?<br/>where, locate, find, show,<br/>mark, outline, box, which part"}
+    where -- yes --> t4["grounding<br/><code>rule</code>"]
+    where -- no --> fallback{"router.llm_fallback on?"}
+    fallback -- no --> t5["vqa<br/><code>default</code>"]
+    fallback -- yes --> t6["the LLM's choice<br/><code>llm</code>"]
+```
 
-In rule 6, a reply that is not exactly one usable label gives `vqa` with the method `llm_invalid`.
+If the LLM's reply is not exactly one usable label, the task is `vqa` with the method `llm_invalid`.
 Three cases to know about:
 
 - "What does this image show?" is treated as a description, not as location wording.
