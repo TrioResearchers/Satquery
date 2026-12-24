@@ -341,13 +341,31 @@ uv run python scripts/prepare_data.py --output data
 | `--vrsbench` | [VRSBench](https://huggingface.co/datasets/xiang709/VRSBench): aerial photos, objects and questions | `grounding`, `vqa` | Unclear: its page names both CC BY 4.0 and CC BY-NC 4.0 |
 | `--bigearthnet` | [BigEarthNet.txt](https://huggingface.co/datasets/BIFOLD-BigEarthNetv2-0/BigEarthNet.txt) with [Sentinel-2 pictures](https://huggingface.co/datasets/timm/bigearthnet-v2-rgb): land cover | `grounding`, `vqa` | CC BY 4.0 (text), CDLA-Permissive 1.0 (pictures) |
 
-Each option is a number of pictures, 1000 by default; 0 leaves the dataset out. A picture gives at most two rows per
-task, and some BigEarthNet pictures also give a request for something that is not there. The script downloads about
-0.5 GB of annotations and only the pictures it needs.
+Each option is a number of pictures, 1000 by default; 0 leaves the dataset out. 10% of them go to `val.jsonl`. A
+picture gives at most two rows per task, and a quarter of the pictures also a request for something that is not there
+(target `{"objects": []}`). The script downloads about 0.5 GB of annotations and only the pictures it needs.
 
-- About 10% of the pictures go to `val.jsonl`. VRSBench contains DIOR photos, so both are divided by original photo,
-  and no photo is in both files. This is not the authors' division: do not report scores on the official test
-  sets of DIOR-RSVG or VRSBench after training on this data.
+**Which photos go where.** No photo is in two files. VRSBench contains DIOR photos, so both datasets are divided by the
+number of the original photo. BigEarthNet keeps its official division, which separates regions.
+
+- Without `--official-splits`, DIOR and VRSBench photos are divided by a hash of their number. This is how the v1
+  adapter was trained. Do not report scores on the authors' test sets after training on this data.
+- With `--official-splits`, the script also writes `test.jsonl` from the authors' test sets (`--test` pictures per
+  dataset, 200 by default): DIOR-RSVG's `test.txt`, VRSBench's `Annotations_val.zip` and BigEarthNet's test split.
+  DIOR-RSVG divides sentences, not photos: 4,206 of its 6,102 test photos also have training sentences. So every photo
+  with a test sentence, or with a crop in VRSBench's test set, is a test photo, and its training and validation
+  sentences are left out. Validation photos lose their training sentences in the same way. `test.jsonl` holds
+  official test sentences only, but `train.jsonl` is smaller than the official training set: **say so when you
+  report scores.**
+- `--official-splits` also writes `test_unseen_by_v1.jsonl`: the test rows whose photo v1 cannot have trained on
+  (BigEarthNet test patches, VRSBench's DOTA photos, and DIOR photos that the hash put in validation). Compare v1
+  with a later adapter only on these rows.
+
+**"Nothing there" requests.** For BigEarthNet, a request names a land-cover class that the patch does not have. For
+DIOR and VRSBench, it is a real sentence from another photo of the same split, about a class that neither dataset
+annotates in this photo. Annotations miss objects, so classes that often come together are never asked for as
+missing when one of them is annotated (airport and airplane, harbor and ship, the sports fields, ...), and vehicles,
+which are everywhere, never are. `RELATED` in the script lists the groups.
 - The labels are not perfect. Some VRSBench sentences name the wrong side of the picture, and BigEarthNet boxes follow
   a land-cover map, not the visible edges.
 - There is no radar, and BigEarthNet's colours are stretched differently from `render.stretch: joint`. Add your own
@@ -545,8 +563,9 @@ greedy decoding. So the adapter is the only difference between the two columns.
 uv run python scripts/eval_adapter.py --rows data/val.jsonl --adapters adapters --output eval_grounding.json
 ```
 
-`--rows` is a JSONL file in the training format, normally `val.jsonl` from `prepare_data.py`. Its photos are never
-in `train.jsonl`. `--limit N` uses only the first N rows. Boxes are compared on the 0–1000 scale of the shown image.
+`--rows` is a JSONL file in the training format, normally `test.jsonl` from `prepare_data.py --official-splits`
+(or `val.jsonl`). Its photos are never in `train.jsonl`. `--limit N` uses only the first N rows. Boxes are compared
+on the 0–1000 scale of the shown image.
 
 | Column | Meaning |
 |---|---|
