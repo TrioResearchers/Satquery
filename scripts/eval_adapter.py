@@ -1,7 +1,8 @@
-"""Score a trained task adapter against the base model on held-out rows of one task: grounding or vqa.
+"""Score a trained task adapter against the base model on held-out rows of one task: grounding, vqa or change_vqa.
 
     uv run python scripts/eval_adapter.py --rows data/val.jsonl --adapters adapters --output eval_grounding.json
     uv run python scripts/eval_adapter.py --task vqa --rows data/val.jsonl --adapters adapters --output eval_vqa.json
+    uv run python scripts/eval_adapter.py --task change_vqa --rows data/test.jsonl --adapters adapters --output eval_change_vqa.json
 
 `--rows` is a JSONL file in the training format (README "Training data"), normally `val.jsonl` from
 `prepare_data.py`. Its photos are never in `train.jsonl` (split by photo), so the scores are held out.
@@ -10,7 +11,7 @@ with the exact prompt of the row and greedy decoding. Only the adapter differs b
 
 The scores are for our own split; they are not official results of the datasets.
 
-Grounding boxes are compared on the 0-1000 scale of the shown image, as in the targets.
+Boxes are compared on the 0-1000 scale of the shown image, as in the targets.
 
 Grounding metrics per setting:
 - parse_rate / valid_json_rate: answers that could be read / were correct JSON without repair.
@@ -28,7 +29,16 @@ VQA metrics per setting:
   "10 to 30%") and text. "yes" and "no" are also apart, because a model that always says "yes" looks good
   where most answers are "yes".
 
-Rows are also broken down by source (dior_, vrsbench_, ben_ file-name prefixes).
+Change VQA metrics per setting, for all rows and per kind (normal, swapped, no_change; see prepare_change_data.py):
+- parse_rate: answers that could be read. An answer that could not be read counts as wrong everywhere.
+- changed_acc: "changed" is the same as in the target.
+- answer_acc: the text answer equals the target, compared as for VQA. The base model does not know the wording of our
+  targets, so this is mainly for comparing adapters.
+- recall@0.5 / precision@0.5: one-to-one matching of all boxes, as for grounding. Precision is n/a without a predicted box.
+- area_iou: overlap of the area covered by all predicted boxes and by all target boxes, average over the rows with a
+  change. It gives credit for the right place when small boxes just miss IoU 0.5.
+
+Rows are also broken down by source (dior_, vrsbench_, ben_, levir_ file-name prefixes).
 """
 
 from __future__ import annotations
@@ -42,6 +52,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
+import numpy as np
 from PIL import Image
 
 from satquery.config import load_config
@@ -51,6 +62,8 @@ from satquery.tasks import box_iou, parse
 Box = Sequence[float]
 
 ANSWER_GROUPS = ("all", "yes/no", "yes", "no", "number", "text")  # "yes/no" is "yes" and "no" together
+CHANGE_KINDS = ("normal", "swapped", "no_change")
+CHANGE_METRICS = ("parse_rate", "changed_acc", "answer_acc", "recall@0.5", "precision@0.5", "area_iou")
 _NUMBER_WORDS = "zero one two three four five six seven eight nine ten eleven twelve".split()
 
 
@@ -102,14 +115,18 @@ def answer_type(target: str) -> str:
     return "number" if re.match(r"[-+]?\d", answer) or answer in _NUMBER_WORDS else "text"
 
 
+def question_of(row: dict[str, Any]) -> str:
+    question = re.search(r"^Question: (.*)$", row["prompt"], re.MULTILINE)
+    return question[1] if question else row["prompt"]
+
+
 def score_vqa_row(row: dict[str, Any], raw: str, root: Path) -> dict[str, Any]:
     result = parse("vqa", raw, read_plain_image(root / row["images"][0]))
-    question = re.search(r"^Question: (.*)$", row["prompt"], re.MULTILINE)
     target = str(row["target"]["answer"])
     return {
         "images": row["images"],
         "source": source_of(row),
-        "question": question[1] if question else row["prompt"],
+        "question": question_of(row),
         "target": target,
         "answer": result.answer,
         "correct": result.answer is not None and normalise_answer(result.answer) == normalise_answer(target),
@@ -178,8 +195,66 @@ def summarise_grounding(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def area_iou(pred: list[Box], truth: list[Box]) -> float:
+    """IoU of the areas that the two lists of boxes cover, on the 0-1000 scale."""
+    covered = np.zeros((2, 1000, 1000), dtype=bool)
+    for layer, boxes in zip(covered, (pred, truth)):
+        for x0, y0, x1, y1 in boxes:
+            layer[y0:y1, x0:x1] = True
+    union = (covered[0] | covered[1]).sum()
+    return float((covered[0] & covered[1]).sum() / union) if union else 0.0
+
+
+def score_change_row(row: dict[str, Any], raw: str, root: Path) -> dict[str, Any]:
+    result = parse("change_vqa", raw, read_plain_image(root / row["images"][1]))
+    target = row["target"]
+    pred = [list(r.box_1000) for r in result.regions if r.kind == "box"]
+    truth = target["regions"]
+    return {
+        "images": row["images"],
+        "source": source_of(row),
+        "kind": row["kind"],
+        "question": question_of(row),
+        "target": target,
+        "changed": result.changed,
+        "answer": result.answer,
+        "changed_correct": result.changed is not None and result.changed == target["changed"],
+        "answer_correct": result.answer is not None and normalise_answer(result.answer) == normalise_answer(target["answer"]),
+        "hits": match(pred, truth),
+        "n_truth": len(truth),
+        "n_pred": len(pred),
+        "area_iou": area_iou(pred, truth) if truth else None,
+        "raw": raw,
+        "parse_method": result.parse_method,
+    }
+
+
+def summarise_change(records: list[dict[str, Any]]) -> dict[str, Any]:
+    def measure(part: list[dict[str, Any]]) -> dict[str, Any]:
+        def rate(values: list[float]) -> float | None:
+            return sum(values) / len(values) if values else None
+
+        hits, n_truth, n_pred = (sum(r[key] for r in part) for key in ("hits", "n_truth", "n_pred"))
+        return {
+            "rows": len(part),
+            "parse_rate": rate([r["parse_method"] != "none" for r in part]),
+            "changed_acc": rate([r["changed_correct"] for r in part]),
+            "answer_acc": rate([r["answer_correct"] for r in part]),
+            "recall@0.5": hits / n_truth if n_truth else None,
+            "precision@0.5": hits / n_pred if n_pred else None,
+            "area_iou": rate([r["area_iou"] for r in part if r["area_iou"] is not None]),
+            "rows_with_boxes": sum(r["n_pred"] > 0 for r in part),
+        }
+
+    return {**measure(records), "by_kind": {kind: measure([r for r in records if r["kind"] == kind]) for kind in CHANGE_KINDS}}
+
+
 # task -> (score one answer, summarise the scored answers)
-SCORERS = {"grounding": (score_grounding_row, summarise_grounding), "vqa": (score_vqa_row, summarise_vqa)}
+SCORERS = {
+    "grounding": (score_grounding_row, summarise_grounding),
+    "vqa": (score_vqa_row, summarise_vqa),
+    "change_vqa": (score_change_row, summarise_change),
+}
 
 
 def load_images(row: dict[str, Any], root: Path) -> list[Image.Image]:
@@ -241,6 +316,16 @@ def print_vqa_table(result: dict[str, Any]) -> None:
         print(f"{dataset:10}{'(parsed)':10}{parts[0]['rows']:>6}" + "".join(cell(p["parse_rate"]) for p in parts))
 
 
+def print_change_table(summary: dict[str, dict[str, Any]]) -> None:
+    """One line per kind of row and setting."""
+    print(f"{'kind':11}{'setting':10}{'rows':>6}" + "".join(f"{m:>15}" for m in CHANGE_METRICS))
+    for kind in ("all", *CHANGE_KINDS):
+        for name, values in summary.items():
+            part = values if kind == "all" else values["by_kind"][kind]
+            cells = ["n/a" if part[m] is None else f"{part[m]:.3f}" for m in CHANGE_METRICS]
+            print(f"{kind:11}{name:10}{part['rows']:>6}" + "".join(f"{c:>15}" for c in cells))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rows", required=True, type=Path, help="val.jsonl in the training format")
@@ -266,6 +351,8 @@ def main() -> None:
                       "dtype": str(vlm.dtype), "device": cfg["vlm"]["device"]}
     if args.task == "vqa":
         print_vqa_table(result)
+    elif args.task == "change_vqa":
+        print_change_table(result["summary"])
     else:
         print_table(result["summary"])
     if args.output:

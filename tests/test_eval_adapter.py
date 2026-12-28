@@ -8,7 +8,17 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from eval_adapter import answer_type, evaluate, load_images, match, normalise_answer, print_vqa_table, read_rows
+from eval_adapter import (
+    answer_type,
+    area_iou,
+    evaluate,
+    load_images,
+    match,
+    normalise_answer,
+    print_change_table,
+    print_vqa_table,
+    read_rows,
+)
 
 
 class FakeVLM:
@@ -151,3 +161,52 @@ def test_model_sees_all_images_of_a_row(tmp_path: Path) -> None:
     evaluate(vlm, [row], tmp_path, {"base": None, "adapter": "vqa"}, "vqa")
     assert vlm.image_sizes == [[(20, 10), (30, 10)]] * 2
     assert [image.mode for image in load_images(row, tmp_path)] == ["RGB", "RGB"]
+
+
+def test_area_iou() -> None:
+    assert area_iou([[0, 0, 100, 100]], [[0, 0, 100, 200]]) == pytest.approx(0.5)
+    assert area_iou([[0, 0, 100, 100], [0, 0, 100, 100]], [[0, 0, 100, 100]]) == 1.0  # the same area counts once
+    assert area_iou([], [[0, 0, 100, 100]]) == 0.0
+
+
+def test_change_scores_per_kind(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    for name in ("levir_a_before.jpg", "levir_a_after.jpg"):
+        Image.new("RGB", (512, 512)).save(tmp_path / name)
+    order, box = ["levir_a_before.jpg", "levir_a_after.jpg"], [100, 100, 300, 300]
+    targets = {
+        "normal": {"changed": True, "answer": "New buildings were built.", "regions": [box, [500, 500, 600, 600]]},
+        "swapped": {"changed": True, "answer": "Buildings were removed.", "regions": [box]},
+        "no_change": {"changed": False, "answer": "No change.", "regions": []},
+    }
+    rows = [
+        {"images": order[::-1] if kind == "swapped" else order, "task": "change_vqa", "kind": kind,
+         "prompt": f"Media-1: x.\nQuestion: {kind}\nCompare.", "target": target}
+        for kind, target in targets.items()
+    ]
+
+    class FakeChangeVLM(FakeVqaVLM):
+        """The base model always sees a change without boxes; the adapter knows about new buildings only."""
+
+        def ask(self, images: list[Image.Image], prompt: str) -> str:
+            assert len(images) == 2
+            if self.task is None:
+                return '{"changed": true, "answer": "yes", "regions": []}'
+            if "swapped" in prompt:
+                return "cannot say"
+            built = "Question: normal" in prompt
+            return json.dumps({"changed": built, "answer": "new buildings were built" if built else "No change",
+                               "regions": [box] if built else []})
+
+    result = evaluate(FakeChangeVLM({}), rows, tmp_path, {"base": None, "adapter": "change_vqa"}, "change_vqa")
+    base, adapter = result["summary"]["base"], result["summary"]["adapter"]
+    assert base["changed_acc"] == pytest.approx(2 / 3) and base["by_kind"]["no_change"]["changed_acc"] == 0.0
+    assert base["recall@0.5"] == 0.0 and base["precision@0.5"] is None and base["area_iou"] == 0.0
+    assert adapter["parse_rate"] == adapter["changed_acc"] == adapter["answer_acc"] == pytest.approx(2 / 3)
+    normal, swapped, same = (adapter["by_kind"][k] for k in ("normal", "swapped", "no_change"))
+    assert (normal["recall@0.5"], normal["precision@0.5"]) == (0.5, 1.0)
+    assert normal["area_iou"] == pytest.approx(0.8)
+    assert swapped["changed_acc"] == swapped["area_iou"] == 0.0  # an answer that cannot be read is wrong
+    assert same["changed_acc"] == 1.0 and same["area_iou"] is None and same["rows_with_boxes"] == 0
+    print_change_table(result["summary"])
+    assert "no_change  adapter        1" in capsys.readouterr().out
+    json.dumps(result)
