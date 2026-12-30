@@ -1,21 +1,33 @@
-"""Score a trained task adapter against the base model on held-out grounding rows.
+"""Score a trained task adapter against the base model on held-out rows of one task: grounding or vqa.
 
     uv run python scripts/eval_adapter.py --rows data/val.jsonl --adapters adapters --output eval_grounding.json
+    uv run python scripts/eval_adapter.py --task vqa --rows data/val.jsonl --adapters adapters --output eval_vqa.json
 
 `--rows` is a JSONL file in the training format (README "Training data"), normally `val.jsonl` from
 `prepare_data.py`. Its photos are never in `train.jsonl` (split by photo), so the scores are held out.
 The SAME loaded model answers every row twice, once with the adapter switched off and once with it on,
 with the exact prompt of the row and greedy decoding. Only the adapter differs between the two columns.
 
-Boxes are compared on the 0-1000 scale of the shown image, as in the targets.
+The scores are for our own split; they are not official results of the datasets.
 
-Metrics per setting:
+Grounding boxes are compared on the 0-1000 scale of the shown image, as in the targets.
+
+Grounding metrics per setting:
 - parse_rate / valid_json_rate: answers that could be read / were correct JSON without repair.
 - acc@0.5 (positive rows): the FIRST predicted box has IoU >= 0.5 with some target box
   (as in compare_backbones.py, where an expression names one object).
 - mean_best_iou (positive rows): IoU of the first predicted box with its best target, 0 if none.
 - recall@0.5 / precision@0.5 (positive rows): greedy one-to-one matching of all boxes.
 - negative_accuracy (rows whose target is {"objects": []}): the model also returns no object.
+
+VQA metrics per setting:
+- parse_rate: answers that could be read. An answer that could not be read counts as wrong.
+- accuracy: the answer equals the target after lowercasing and removing extra spaces and final punctuation.
+  Nothing else is forgiven: "two" is not "2".
+- The accuracy is also given per type of the TARGET answer: yes/no, number (counts, and ranges such as
+  "10 to 30%") and text. "yes" and "no" are also apart, because a model that always says "yes" looks good
+  where most answers are "yes".
+
 Rows are also broken down by source (dior_, vrsbench_, ben_ file-name prefixes).
 """
 
@@ -24,6 +36,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import re
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
@@ -36,6 +49,9 @@ from satquery.io import read_plain_image
 from satquery.tasks import box_iou, parse
 
 Box = Sequence[float]
+
+ANSWER_GROUPS = ("all", "yes/no", "yes", "no", "number", "text")  # "yes/no" is "yes" and "no" together
+_NUMBER_WORDS = "zero one two three four five six seven eight nine ten eleven twelve".split()
 
 
 class Asker(Protocol):
@@ -74,7 +90,50 @@ def match(pred: list[Box], truth: list[Box], threshold: float = 0.5) -> int:
     return hits
 
 
-def score_row(row: dict[str, Any], raw: str, root: Path) -> dict[str, Any]:
+def normalise_answer(text: str) -> str:
+    """Lowercase, single spaces, and no punctuation at the end."""
+    return " ".join(text.lower().split()).rstrip(" .,;:!?")
+
+
+def answer_type(target: str) -> str:
+    answer = normalise_answer(target)
+    if answer in ("yes", "no"):
+        return answer
+    return "number" if re.match(r"[-+]?\d", answer) or answer in _NUMBER_WORDS else "text"
+
+
+def score_vqa_row(row: dict[str, Any], raw: str, root: Path) -> dict[str, Any]:
+    result = parse("vqa", raw, read_plain_image(root / row["images"][0]))
+    question = re.search(r"^Question: (.*)$", row["prompt"], re.MULTILINE)
+    target = str(row["target"]["answer"])
+    return {
+        "images": row["images"],
+        "source": source_of(row),
+        "question": question[1] if question else row["prompt"],
+        "target": target,
+        "answer": result.answer,
+        "correct": result.answer is not None and normalise_answer(result.answer) == normalise_answer(target),
+        "answer_type": answer_type(target),
+        "raw": raw,
+        "parse_method": result.parse_method,
+    }
+
+
+def summarise_vqa(records: list[dict[str, Any]]) -> dict[str, Any]:
+    groups = {}
+    for group in ANSWER_GROUPS:
+        types = {"all": ("yes", "no", "number", "text"), "yes/no": ("yes", "no")}.get(group, (group,))
+        correct = [r["correct"] for r in records if r["answer_type"] in types]
+        groups[group] = {"rows": len(correct), "accuracy": sum(correct) / len(correct) if correct else None}
+    return {
+        "rows": len(records),
+        "parse_rate": sum(r["parse_method"] != "none" for r in records) / len(records) if records else None,
+        "accuracy": groups["all"]["accuracy"],
+        "by_answer_type": groups,
+    }
+
+
+def score_grounding_row(row: dict[str, Any], raw: str, root: Path) -> dict[str, Any]:
     scene = read_plain_image(root / row["images"][0])
     result = parse("grounding", raw, scene)
     pred = [list(o.box_1000) for o in result.objects if o.kind == "box"]
@@ -95,7 +154,7 @@ def score_row(row: dict[str, Any], raw: str, root: Path) -> dict[str, Any]:
     return record
 
 
-def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
+def summarise_grounding(records: list[dict[str, Any]]) -> dict[str, Any]:
     pos = [r for r in records if r["positive"]]
     neg = [r for r in records if not r["positive"]]
 
@@ -119,17 +178,32 @@ def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def evaluate(vlm: Asker, rows: list[dict[str, Any]], root: Path, settings: dict[str, str | None]) -> dict[str, Any]:
+# task -> (score one answer, summarise the scored answers)
+SCORERS = {"grounding": (score_grounding_row, summarise_grounding), "vqa": (score_vqa_row, summarise_vqa)}
+
+
+def load_images(row: dict[str, Any], root: Path) -> list[Image.Image]:
+    """All images of the row, in order: change_vqa and fusion have two."""
+    images = []
+    for path in row["images"]:
+        with Image.open(root / path) as image:
+            images.append(image.convert("RGB"))
+    return images
+
+
+def evaluate(
+    vlm: Asker, rows: list[dict[str, Any]], root: Path, settings: dict[str, str | None], task: str = "grounding"
+) -> dict[str, Any]:
     """settings: column name -> adapter name (None = base model)."""
+    score_row, summarise = SCORERS[task]
     records: dict[str, list[dict[str, Any]]] = {name: [] for name in settings}
     for number, row in enumerate(rows, start=1):
-        with Image.open(root / row["images"][0]) as image:
-            image = image.convert("RGB")
-            for name, adapter in settings.items():
-                used = vlm.set_task(adapter)
-                if used != adapter:
-                    raise RuntimeError(f"asked for adapter {adapter!r} but the model uses {used!r}")
-                records[name].append(score_row(row, vlm.ask([image], row["prompt"]), root))
+        images = load_images(row, root)
+        for name, adapter in settings.items():
+            used = vlm.set_task(adapter)
+            if used != adapter:
+                raise RuntimeError(f"asked for adapter {adapter!r} but the model uses {used!r}")
+            records[name].append(score_row(row, vlm.ask(images, row["prompt"]), root))
         if number % 25 == 0:
             print(f"{number}/{len(rows)} rows", flush=True)
     summary = {name: summarise(recs) for name, recs in records.items()}
@@ -151,11 +225,27 @@ def print_table(summary: dict[str, dict[str, Any]]) -> None:
         print(f"{name:10}" + "".join(cells))
 
 
+def print_vqa_table(result: dict[str, Any]) -> None:
+    """One line per dataset and answer type, one accuracy column per setting."""
+    names = list(result["summary"])
+    print(f"{'dataset':10}{'answers':10}{'rows':>6}" + "".join(f"{n:>10}" for n in names))
+
+    def cell(value: float | None) -> str:
+        return f"{'n/a' if value is None else format(value, '.3f'):>10}"
+
+    for dataset in ("all", *result["by_source"][names[0]]):
+        parts = [result["summary"][n] if dataset == "all" else result["by_source"][n][dataset] for n in names]
+        for group in ANSWER_GROUPS:
+            cells = [part["by_answer_type"][group] for part in parts]
+            print(f"{dataset:10}{group:10}{cells[0]['rows']:>6}" + "".join(cell(c["accuracy"]) for c in cells))
+        print(f"{dataset:10}{'(parsed)':10}{parts[0]['rows']:>6}" + "".join(cell(p["parse_rate"]) for p in parts))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rows", required=True, type=Path, help="val.jsonl in the training format")
     parser.add_argument("--adapters", required=True, type=Path, help="folder with <task>/adapter_config.json")
-    parser.add_argument("--task", default="grounding", choices=("grounding",))
+    parser.add_argument("--task", default="grounding", choices=tuple(SCORERS))
     parser.add_argument("--limit", type=int, help="use only the first N rows of the task")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--output", type=Path, help="write summaries and every raw answer to this JSON file")
@@ -171,10 +261,13 @@ def main() -> None:
     vlm.load_adapters(args.adapters)
     if args.task not in vlm.adapters:
         raise SystemExit(f"no {args.task} adapter in {args.adapters}")
-    result = evaluate(vlm, rows, args.rows.parent, {"base": None, "adapter": args.task})
-    result["meta"] = {"rows_file": str(args.rows), "adapters": str(args.adapters), "backbone": vlm.model_id,
+    result = evaluate(vlm, rows, args.rows.parent, {"base": None, "adapter": args.task}, args.task)
+    result["meta"] = {"task": args.task, "rows_file": str(args.rows), "adapters": str(args.adapters), "backbone": vlm.model_id,
                       "dtype": str(vlm.dtype), "device": cfg["vlm"]["device"]}
-    print_table(result["summary"])
+    if args.task == "vqa":
+        print_vqa_table(result)
+    else:
+        print_table(result["summary"])
     if args.output:
         args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     del vlm
