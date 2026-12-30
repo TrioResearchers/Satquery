@@ -3,7 +3,7 @@
 Share of correct answers, from `scripts/eval_adapter.py --task vqa`. These scores are for our own samples of the data.
 **They are not official VRSBench or BigEarthNet results.**
 
-- Backbone: `LiquidAI/LFM3-VL-2B`, float16. Adapter: `adapter_vqa.zip` (unzip it in the repository root).
+- Backbone: `LiquidAI/LFM3-VL-2B`, float16. The adapter is shared privately with the team, not in this repository.
 - Data: `prepare_data.py --official-splits`, 3,509 VQA training rows, 1 epoch, 220 steps, `config.yaml` unchanged.
 - Mean training loss 0.278, evaluation loss 0.135. Every answer of both models could be parsed.
 
