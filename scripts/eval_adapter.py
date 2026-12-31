@@ -1,4 +1,4 @@
-"""Score a trained task adapter against the base model on held-out rows of one task: grounding, vqa or change_vqa.
+"""Score a trained task adapter against the base model on held-out rows of one task: grounding, vqa, change_vqa or fusion.
 
     uv run python scripts/eval_adapter.py --rows data/val.jsonl --adapters adapters --output eval_grounding.json
     uv run python scripts/eval_adapter.py --task vqa --rows data/val.jsonl --adapters adapters --output eval_vqa.json
@@ -21,7 +21,7 @@ Grounding metrics per setting:
 - recall@0.5 / precision@0.5 (positive rows): greedy one-to-one matching of all boxes.
 - negative_accuracy (rows whose target is {"objects": []}): the model also returns no object.
 
-VQA metrics per setting:
+VQA and fusion metrics per setting:
 - parse_rate: answers that could be read. An answer that could not be read counts as wrong.
 - accuracy: the answer equals the target after lowercasing and removing extra spaces and final punctuation.
   Nothing else is forgiven: "two" is not "2".
@@ -254,6 +254,7 @@ SCORERS = {
     "grounding": (score_grounding_row, summarise_grounding),
     "vqa": (score_vqa_row, summarise_vqa),
     "change_vqa": (score_change_row, summarise_change),
+    "fusion": (score_vqa_row, summarise_vqa),  # only the answer is scored; the data has no true `views_used`
 }
 
 
@@ -349,7 +350,7 @@ def main() -> None:
     result = evaluate(vlm, rows, args.rows.parent, {"base": None, "adapter": args.task}, args.task)
     result["meta"] = {"task": args.task, "rows_file": str(args.rows), "adapters": str(args.adapters), "backbone": vlm.model_id,
                       "dtype": str(vlm.dtype), "device": cfg["vlm"]["device"]}
-    if args.task == "vqa":
+    if args.task in ("vqa", "fusion"):
         print_vqa_table(result)
     elif args.task == "change_vqa":
         print_change_table(result["summary"])
